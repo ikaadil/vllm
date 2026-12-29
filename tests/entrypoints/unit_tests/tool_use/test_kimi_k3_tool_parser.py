@@ -20,7 +20,10 @@ from vllm.parser.kimi_k3 import KimiK3Parser
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning.kimi_k3_reasoning_parser import KimiK3ReasoningParser
 from vllm.tokenizers.protocol import TokenizerLike
-from vllm.tool_parsers.kimi_k3_tool_parser import KimiK3ToolParser
+from vllm.tool_parsers.kimi_k3_tool_parser import (
+    KimiK3ToolParser,
+    _JSONStreamNormalizer,
+)
 
 OPEN = "<|open|>"
 CLOSE = "<|close|>"
@@ -426,7 +429,7 @@ def test_streaming_split_markers_do_not_leak():
                 "calc",
                 1,
                 _arg("text", "string", 'quote " slash \\ newline\n'),
-                _arg("bad", "object", "{"),
+                _arg("bad", "object", "not json"),
             ),
             _call("calc", 2, _arg("x", "number", "2"), _arg("y", "array", "[1]")),
         ),
@@ -490,31 +493,354 @@ def test_streaming_string_arguments_before_call_closes():
     ]
 
 
-def test_streaming_does_not_emit_partial_typed_arguments():
+def test_streaming_emits_partial_typed_arguments():
+    """Typed arguments stream as they arrive, not once their argument closes.
+
+    A long object value arrives as many small deltas whose concatenation
+    equals the non-streaming result; pieces of the value are sent before its
+    argument closes.
+    """
     request = _request()
     parser = KimiK3ToolParser(_dummy_tokenizer())
-    previous_text = ""
-    chunks = [
-        f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}',
-        f'{OPEN}argument key="opts" type="object"{SEP}{{"a":',
-        f"1}}{CLOSE}argument{SEP}",
+    value = 'a"b\\c' * 20
+    escaped = json.dumps(value)[1:-1]
+    output = (
+        f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}'
+        f'{OPEN}argument key="opts" type="object"{SEP}{{"k": {json.dumps(value)}}}'
+    )
+    pieces = [
+        output[: len(output) - 30],
+        output[-30:-12],
+        output[-12:],
     ]
     messages = []
-    for delta_text in chunks:
+    previous_text = ""
+    for delta_text in pieces:
         current_text = previous_text + delta_text
-        messages.append(
-            parser.extract_tool_calls_streaming(
-                previous_text, current_text, delta_text, [], [], [], request
-            )
+        message = parser.extract_tool_calls_streaming(
+            previous_text, current_text, delta_text, [], [], [], request
         )
+        if message is not None:
+            messages.append(message)
         previous_text = current_text
 
-    assert messages[1] is None
-    message = messages[2]
-    assert message is not None
-    function = message.tool_calls[0].function
-    assert function is not None
-    assert function.arguments == '"opts": {"a": 1}'
+    # The first frame covers the argument open and the start of the value:
+    # the key and the object opening are on the wire before the value ends.
+    first = messages[0].tool_calls[0].function
+    assert first is not None
+    assert (first.arguments or "").startswith('{"opts": {"k": "')
+    # The middle frame streams more of the value while the argument is open.
+    middle = messages[1].tool_calls[0].function
+    assert middle is not None
+    assert middle.arguments
+    streamed = "".join(
+        call.function.arguments or ""
+        for message in messages
+        for call in message.tool_calls or []
+    )
+    assert streamed == '{"opts": {"k": "' + escaped + '"}'
+
+
+LONG = "The quick brown fox jumps over the lazy dog. " * 70  # ~3,200 characters
+NESTED = {
+    "summary": LONG,
+    "details": {
+        "body": LONG + ' with "quotes", a backslash \\ and a\nnewline',
+        "tags": ["a", "b", "café"],
+    },
+    "score": 0.75,
+    "ok": True,
+    "nothing": None,
+}
+DEEP = [
+    {"id": i, "text": LONG, "flags": [True, False], "meta": {"n": i}} for i in range(12)
+]
+
+
+def _streamed_calls(messages: list[DeltaMessage]) -> dict[int, dict]:
+    """Per streamed call: name, concatenated arguments and argument delta sizes.
+
+    The delta that announces a call (it carries the id, name and the opening
+    `{`) is not counted in the sizes.
+    """
+    streamed: dict[int, dict] = {}
+    for message in messages:
+        for call in message.tool_calls or []:
+            assert call.function is not None
+            entry = streamed.setdefault(
+                call.index, {"name": None, "arguments": "", "sizes": []}
+            )
+            if call.id is not None:
+                entry["name"] = call.function.name
+            arguments = call.function.arguments or ""
+            if entry["arguments"]:
+                entry["sizes"].append(len(arguments))
+            entry["arguments"] += arguments
+    return streamed
+
+
+def _non_streamed_args(parser: KimiK3ToolParser, output: str) -> list[str]:
+    extracted = parser.extract_tool_calls(output, _request())
+    assert extracted.tools_called
+    return [call.function.arguments for call in extracted.tool_calls]
+
+
+@pytest.mark.parametrize("piece", [1, 2, 3, 7, 10**6])
+@pytest.mark.parametrize("indent", [None, 2])
+@pytest.mark.parametrize("ensure_ascii", [False, True])
+def test_json_stream_normalizer_matches_json_dumps(piece, indent, ensure_ascii):
+    docs = [
+        NESTED,
+        DEEP,
+        {"k": "v" * 50},
+        [],
+        12.5,
+        {"esc": 'é😀\b\f\n\r\t"\\'},
+        "plain",
+    ]
+    for doc in docs:
+        raw = json.dumps(doc, indent=indent, ensure_ascii=ensure_ascii)
+        normalizer = _JSONStreamNormalizer()
+        pieces: list[str] = []
+        for i in range(0, len(raw), piece):
+            pieces += normalizer.feed(raw[i : i + piece])
+        pieces += normalizer.close()
+        assert not normalizer.error
+        assert "".join(pieces) == json.dumps(json.loads(raw), ensure_ascii=False)
+
+
+def test_json_stream_normalizer_pieces_and_held_numbers():
+    raw = json.dumps({"text": LONG, "n": 12.5, "e": 1e3}, ensure_ascii=False)
+    normalizer = _JSONStreamNormalizer()
+    largest = 0
+    for i in range(0, len(raw), 4):
+        pieces = normalizer.feed(raw[i : i + 4])
+        largest = max([largest] + [len(piece) for piece in pieces])
+    assert largest <= 4 + 4  # an escaped character doubles, a surrogate pair combines
+
+    normalizer = _JSONStreamNormalizer()
+    assert "".join(normalizer.feed('{"n": 12')) == '{"n": '  # 12 may still become 12.5
+    assert normalizer.feed(".5") == []  # sent only once complete
+    assert normalizer.close() == ["12.5", "}"]
+
+
+def test_json_stream_normalizer_closes_cut_values_and_flags_non_json():
+    for cut in ('{"a": [1, 2', '{"a": "unterminated', '{"a": [1, {"b', '{"a": 1,\n'):
+        normalizer = _JSONStreamNormalizer()
+        served = "".join(normalizer.feed(cut) + normalizer.close())
+        assert not normalizer.error
+        assert json.loads(served) is not None
+
+    for bad in ("x", "{x", "12x", '{"a": }', "[1,]", "nul"):
+        normalizer = _JSONStreamNormalizer()
+        served = normalizer.feed(bad) + normalizer.close()
+        assert normalizer.error, bad
+        if served:  # anything served before the error stays valid JSON
+            json.loads("".join(served))
+
+
+@pytest.mark.parametrize("chunk_size", [3, 5, 11])
+def test_streaming_large_typed_object_argument_arrives_in_small_deltas(chunk_size):
+    output = _tools(_call("calc", 1, _arg("query", "object", json.dumps(NESTED))))
+
+    messages = _stream(KimiK3ToolParser(_dummy_tokenizer()), output, chunk_size)
+    streamed = _streamed_calls(messages)
+
+    assert (
+        streamed[0]["arguments"]
+        == _non_streamed_args(KimiK3ToolParser(_dummy_tokenizer()), output)[0]
+    )
+    # Many small deltas instead of one buffered chunk: every delta stays within
+    # the fed text plus the longest key and a little room for escapes.
+    sizes = streamed[0]["sizes"]
+    assert len(sizes) > len(output) // (chunk_size + 6)
+    assert max(sizes) <= chunk_size + max(len(key) for key in NESTED) + 6
+
+
+def test_streaming_deep_typed_array_argument_arrives_in_small_deltas():
+    output = _tools(_call("calc", 1, _arg("rows", "array", json.dumps(DEEP))))
+
+    messages = _stream(KimiK3ToolParser(_dummy_tokenizer()), output, 6)
+    streamed = _streamed_calls(messages)
+
+    assert (
+        streamed[0]["arguments"]
+        == _non_streamed_args(KimiK3ToolParser(_dummy_tokenizer()), output)[0]
+    )
+    sizes = streamed[0]["sizes"]
+    assert len(sizes) > 2000
+    assert max(sizes) <= 6 + len("text") + 6
+
+
+@pytest.mark.parametrize("chunk_size", [1, 4, 9, 23])
+def test_streaming_typed_argument_with_escapes_matches_non_streamed(chunk_size):
+    doc = {
+        "a": {"b": ["x" * 500, {"c": 'quote " backslash \\ é 😀', "d": "\n\t\r\b\f"}]},
+        "e": 1.0,
+        "f": -0.0,
+        "g": 10000000000000000000000,
+    }
+    output = _tools(
+        _call(
+            "calc",
+            1,
+            _arg("data", "object", json.dumps(doc)),
+            _arg("s", "string", 'raw " text'),
+        )
+    )
+
+    messages = _stream(KimiK3ToolParser(_dummy_tokenizer()), output, chunk_size)
+    streamed = _streamed_calls(messages)
+
+    assert (
+        streamed[0]["arguments"]
+        == _non_streamed_args(KimiK3ToolParser(_dummy_tokenizer()), output)[0]
+    )
+
+
+def test_streaming_typed_scalars_match_non_streamed_result():
+    output = _tools(
+        _call(
+            "calc",
+            1,
+            _arg("n", "number", "12.5"),
+            _arg("i", "number", "-3"),
+            _arg("b", "boolean", "true"),
+            _arg("z", "null", "null"),
+            _arg("l", "array", "[1, 2, 3]"),
+            _arg("o", "object", "{}"),
+            _arg("e", "object", ""),
+            _arg("bad", "number", "twelve"),
+            _arg("alsobad", "array", "not json"),
+        )
+    )
+
+    messages = _stream(KimiK3ToolParser(_dummy_tokenizer()), output, 3)
+    streamed = _streamed_calls(messages)
+
+    assert (
+        streamed[0]["arguments"]
+        == _non_streamed_args(KimiK3ToolParser(_dummy_tokenizer()), output)[0]
+    )
+    assert json.loads(streamed[0]["arguments"]) == {
+        "n": 12.5,
+        "i": -3,
+        "b": True,
+        "z": None,
+        "l": [1, 2, 3],
+        "o": {},
+        "e": "",
+        "bad": "twelve",
+        "alsobad": "not json",
+    }
+
+
+def test_streaming_number_argument_is_sent_once_complete():
+    output = _tools(_call("calc", 1, _arg("v", "number", "12.5")))
+    request = _request()
+
+    def streamed_so_far(stop: int) -> str:
+        parser = KimiK3ToolParser(_dummy_tokenizer())
+        arguments = ""
+        previous_text = ""
+        for end in range(1, stop + 1):
+            current_text = output[:end]
+            delta_text = current_text[len(previous_text) :]
+            message = parser.extract_tool_calls_streaming(
+                previous_text, current_text, delta_text, [], [], [], request
+            )
+            if message is not None:
+                for call in message.tool_calls or []:
+                    function = call.function
+                    if function is not None:
+                        arguments += function.arguments or ""
+            previous_text = current_text
+        return arguments
+
+    # "12" alone may still become "12.5": only the announcement is on the wire.
+    at_digits = output.index("12.5") + 2
+    assert streamed_so_far(at_digits) == "{"
+    # The key travels with the first piece of the value: the complete number.
+    at_closed = output.index("12.5") + 4 + len(f"{CLOSE}argument{SEP}")
+    assert streamed_so_far(at_closed) == '{"v": 12.5'
+
+
+@pytest.mark.parametrize("chunk_size", [1, 3, 8, 17, 10**6])
+def test_streaming_string_arguments_still_stream_as_they_arrive(chunk_size):
+    flat = 'plain "quoted" back\\slash \n newline é ' * 400
+    output = _tools(
+        _call(
+            "calc", 1, _arg("text", "string", flat), _arg("unit", "string", "celsius")
+        ),
+        _call("calc", 2, _arg("text", "string", "second call")),
+    )
+
+    messages = _stream(KimiK3ToolParser(_dummy_tokenizer()), output, chunk_size)
+    streamed = _streamed_calls(messages)
+    expected = _non_streamed_args(KimiK3ToolParser(_dummy_tokenizer()), output)
+
+    assert streamed[0]["arguments"] == expected[0]
+    assert streamed[1]["arguments"] == expected[1]
+    # No delta is longer than the text that produced it, plus escapes and the
+    # key preamble of the first one.
+    assert max(streamed[0]["sizes"], default=0) <= 2 * chunk_size + 16
+
+
+def test_streaming_multiple_calls_with_mixed_arguments_match_non_streamed():
+    doc = {"filters": {"tags": ["a", "b"], "limit": 10}, "mode": "fast"}
+    output = _tools(
+        _call(
+            "calc", 1, _arg("opts", "object", json.dumps(doc)), _arg("q", "string", "h")
+        ),
+        _call("calc", 2, _arg("rows", "array", json.dumps(DEEP[:3]))),
+        _call("calc", 3, _arg("q", "string", "x")),
+    )
+    expected = _non_streamed_args(KimiK3ToolParser(_dummy_tokenizer()), output)
+
+    for chunk_size in (2, 5, 13):
+        messages = _stream(KimiK3ToolParser(_dummy_tokenizer()), output, chunk_size)
+        streamed = _streamed_calls(messages)
+        assert [streamed[i]["name"] for i in range(3)] == ["calc", "calc", "calc"]
+        for i in range(3):
+            assert streamed[i]["arguments"] == expected[i], (i, chunk_size)
+
+
+def test_streaming_typed_value_cut_short_closes_as_valid_json():
+    value = '{"a": [1, 2, {"b": "text'
+    cut_by_call = (
+        f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}'
+        f'{OPEN}argument key="opts" type="object"{SEP}{value}'
+        f"{CLOSE}call{SEP}{CLOSE}tools{SEP}"
+    )
+    cut_by_channel = (
+        f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}'
+        f'{OPEN}argument key="opts" type="object"{SEP}{value}'
+        f"{CLOSE}tools{SEP}"
+    )
+    for output in (cut_by_call, cut_by_channel):
+        messages = _stream(KimiK3ToolParser(_dummy_tokenizer()), output, 4)
+        streamed = _streamed_calls(messages)
+        # Open arrays and objects are closed so what streamed stays valid JSON.
+        assert json.loads(streamed[0]["arguments"]) == {
+            "opts": {"a": [1, 2, {"b": "text"}]}
+        }
+    # A typed value nothing was sent of is dropped, like the non-streaming
+    # path (see test_streaming_unclosed_argument_respects_call_boundary).
+
+
+def test_streaming_malformed_typed_value_after_partial_stream():
+    """A typed value that is invalid JSON with a valid JSON start.
+
+    `{` streams its start and only turns out invalid at the argument close,
+    when the streamed text cannot be retracted: it is closed as valid JSON.
+    The non-streaming path sends such a value as a string instead.
+    """
+    output = _tools(_call("calc", 1, _arg("bad", "object", "{")))
+
+    messages = _stream(KimiK3ToolParser(_dummy_tokenizer()), output, 4)
+    streamed = _streamed_calls(messages)
+
+    assert streamed[0]["arguments"] == '{"bad": {}}'
 
 
 @pytest.mark.parametrize("value_type", ["string", "number"])
